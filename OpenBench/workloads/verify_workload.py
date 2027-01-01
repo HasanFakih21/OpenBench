@@ -39,6 +39,9 @@ import re
 import requests
 import traceback
 
+import Client.isa_detector
+import Client.uarch_detector
+
 import OpenBench.config
 import OpenBench.utils
 
@@ -109,6 +112,10 @@ def verify_test_creation(errors, request):
         (verify_integer        , 'scale_nps', 'Scale NPS'),
         (verify_greater_than   , 'scale_nps', 'Scale NPS', 0),
 
+        # Verify the Machine Settings
+        (verify_machine_regex  , 'isa_regex', 'ISA', Client.isa_detector.ISA_NAMES),
+        (verify_machine_regex  , 'uarch_regex', 'Microarch', Client.uarch_detector.UARCH_NAMES),
+
         # Verify everything about the Adjudicaton Settings
         (verify_syzygy_field   , 'syzygy_adj', 'Syzygy Adjudication'),
         (verify_win_adj        , 'win_adj'),
@@ -149,18 +156,22 @@ def verify_tune_creation(errors, request):
         (verify_integer        , 'scale_nps', 'Scale NPS'),
         (verify_greater_than   , 'scale_nps', 'Scale NPS', 0),
 
+        # Verify the Machine Settings
+        (verify_machine_regex         , 'isa_regex', 'ISA', Client.isa_detector.ISA_NAMES),
+        (verify_machine_regex         , 'uarch_regex', 'Microarch', Client.uarch_detector.UARCH_NAMES),
+
         # Verify everything about the Adjudicaton Settings
         (verify_syzygy_field          , 'syzygy_adj', 'Syzygy Adjudication'),
         (verify_win_adj               , 'win_adj'),
         (verify_draw_adj              , 'draw_adj'),
 
         # Verify everything about the SPSA Settings
-        (verify_float                 , 'spsa_alpha', 'SPSA A-Ratio'),
+        (verify_float                 , 'spsa_A_ratio', 'SPSA A-Ratio'),
         (verify_float                 , 'spsa_alpha', 'SPSA Alpha'),
         (verify_float                 , 'spsa_gamma', 'SPSA Gamma'),
         (verify_integer               , 'spsa_iterations', 'SPSA Iterations'),
         (verify_integer               , 'spsa_pairs_per', 'SPSA Pairs-Per'),
-        (verify_greater_than          , 'spsa_alpha', 'SPSA A-Ratio', 0.00),
+        (verify_greater_than          , 'spsa_A_ratio', 'SPSA A-Ratio', 0.00),
         (verify_greater_than          , 'spsa_alpha', 'SPSA Alpha', 0.00),
         (verify_greater_than          , 'spsa_gamma', 'SPSA Gamma', 0.00),
         (verify_greater_than          , 'spsa_iterations', 'SPSA Iterations', 0),
@@ -211,6 +222,10 @@ def verify_datagen_creation(errors, request):
         (verify_integer        , 'scale_nps', 'Scale NPS'),
         (verify_greater_than   , 'scale_nps', 'Scale NPS', 0),
 
+        # Verify the Machine Settings
+        (verify_machine_regex  , 'isa_regex', 'ISA', Client.isa_detector.ISA_NAMES),
+        (verify_machine_regex  , 'uarch_regex', 'Microarch', Client.uarch_detector.UARCH_NAMES),
+
         # Verify everything about the Adjudicaton Settings
         (verify_syzygy_field   , 'syzygy_adj', 'Syzygy Adjudication'),
         (verify_win_adj        , 'win_adj'),
@@ -248,6 +263,19 @@ def verify_book(errors, request, field, field_name):
 def verify_time_control(errors, request, field, field_name):
     try: OpenBench.utils.TimeControl.parse(request.POST[field])
     except: errors.append('{0} is not parsable'.format(field_name))
+
+def verify_machine_regex(errors, request, field, field_name, names):
+
+    # Must be a valid regex, short enough to store, and match at least one of
+    # the names that a Client can report. Matching is a search, not a full match.
+    try:
+        pattern = request.POST[field]
+        assert len(pattern) <= 128
+        regex = re.compile(pattern)
+    except: return errors.append('{0} is not a valid regular expression, of at most 128 characters'.format(field_name))
+
+    if not any(regex.search(name) for name in names):
+        errors.append('{0} regular expression does not match any known {0}'.format(field_name))
 
 def verify_win_adj(errors, request, field):
     try:
@@ -344,7 +372,7 @@ def verify_spsa_distribution_type(errors, request, field, field_name):
     except: errors.append('%s must be in %s' % (field_name, ', '.join(candidates)))
 
 def verify_upload_pgns(errors, request, field, field_name):
-    try: request.POST[field] in ['FALSE', 'COMPACT', 'VERBOSE']
+    try: assert request.POST[field] in ['FALSE', 'COMPACT', 'VERBOSE']
     except: errors.append('"%s" must be FALSE, COMPACT, or VERBOSE' % (field_name))
 
 def verify_datagen_games(errors, request, field):
@@ -433,11 +461,8 @@ def collect_github_info(errors, request, field):
         errors.append('Unable to parse a Bench for %s' % (branch))
         return
 
-    info = request.POST.get('info') or (
-        strip_message(data['commit']['message']) if request.POST['dev_branch'] != request.POST['base_branch'] else ''
-    )
     source = OpenBench.utils.path_join(base, 'zipball', data['sha'])
-    return (source, branch, data['sha'], bench, info)
+    return (source, branch, data['sha'], bench, data['commit']['message'])
 
 def requests_illegal_fork(request, field):
 
@@ -461,7 +486,20 @@ def determine_bench(request, field, message):
         return int(benches[-1].replace(',', ''))
     except: return None
 
-def strip_message(message):
+def determine_info(request, message):
+
+    # Use the provided info if possible
+    if info := request.POST.get('info'):
+        return info
+
+    # Do not auto populate when comparing different engines, or the same branch
+    if request.POST.get('dev_engine') != request.POST.get('base_engine'):
+        return ''
+
+    if request.POST.get('dev_branch') == request.POST.get('base_branch'):
+        return ''
+
+    # Strip the bench from the commit message, and tidy the whitespace
     lines = message.strip().split("\n")
     bench_search = re.compile(r"(^|\s)[Bb]ench[ :]+([1-9]\d{5,7})(?!\d)")
     for i, line in enumerate(reversed(lines)):

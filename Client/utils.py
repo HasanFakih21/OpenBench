@@ -24,14 +24,21 @@ import os
 import platform
 import requests
 import shutil
+import signal
 import subprocess
 import tempfile
 import zipfile
+
+# Without zstandard, we simply download uncompressed Networks
+try: import zstandard
+except ImportError: zstandard = None
 
 ## Local imports must only use "import x", never "from x import ..."
 
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
+
+MAX_BUILD_TIME_SECONDS = 120
 
 
 class OpenBenchFatalWorkerException(Exception):
@@ -95,6 +102,29 @@ def kill_process_by_name(process_name):
 
     if IS_WINDOWS:
         subprocess.run(['taskkill', '/f', '/im', process_name])
+
+def kill_build_process(process, exe_name):
+
+    # Kill make, and everything it spawned (compilers, PGO runs of the engine)
+    try:
+        if IS_LINUX:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        if IS_WINDOWS:
+            subprocess.run(['taskkill', '/f', '/t', '/pid', str(process.pid)])
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+    # PGO builds run the engine, which may escape the tree. EXE= gives us the name
+    kill_process_by_name(exe_name)
+    if IS_WINDOWS and not exe_name.endswith('.exe'):
+        kill_process_by_name(exe_name + '.exe')
+
+    # Collect whatever output we can, without risking another hang
+    try:
+        return process.communicate(timeout=5)[0].decode('utf-8', errors='replace')
+    except Exception:
+        process.kill()
+        return ''
 
 def url_join(*args, trailing_slash=True):
 
@@ -240,13 +270,18 @@ def download_network(server, username, password, engine, net_name, net_sha, net_
 
         # Format the API request, including credentials
         print ('Fetching %s (%s) for %s' % (net_name, net_sha, engine))
-        endpoint = 'api/networks/%s/%s' % (engine, net_sha)
+        endpoint = 'api/networks/%s/%s%s' % (engine, net_sha, '/compressed' if zstandard else '')
         request  = credentialed_request(server, username, password, endpoint)
+
+        # The server falls back to the original file, so check what we received
+        decompressor = None
+        if request.headers.get('Content-Disposition', '').endswith('.zst'):
+            decompressor = zstandard.ZstdDecompressor().decompressobj()
 
         # Write the content out to the net_path in kb chunks
         with open(net_path, 'wb') as fout:
             for chunk in request.iter_content(chunk_size=1024):
-                if chunk: fout.write(chunk)
+                if chunk: fout.write(decompressor.decompress(chunk) if decompressor else chunk)
             fout.flush()
 
     else:
@@ -297,9 +332,22 @@ def prepare_engine(engine, net_path, branch, source, make_path, out_path, privat
         bin_path  = os.path.join(make_path, os.path.basename(out_path))
         make_cmd  = makefile_command(net_path, make_path, os.path.basename(out_path), compiler)
 
+        # Run in a new session / process group, so that we may kill the entire tree on timeout
+        if IS_WINDOWS: group_args = { 'creationflags'    : subprocess.CREATE_NEW_PROCESS_GROUP }
+        else:          group_args = { 'start_new_session': True }
+
         # Build the engine, which will produce a binary to bin_path, to be moved after
-        process     = subprocess.Popen(make_cmd, cwd=make_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        comp_output = process.communicate()[0].decode('utf-8')
+        process = subprocess.Popen(
+            make_cmd, cwd=make_path, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, **group_args)
+
+        try:
+            comp_output = process.communicate(timeout=MAX_BUILD_TIME_SECONDS)[0].decode('utf-8', errors='replace')
+
+        except subprocess.TimeoutExpired:
+            comp_output = kill_build_process(process, os.path.basename(out_path))
+            message     = 'Build exceeded the max duration of %d seconds' % (MAX_BUILD_TIME_SECONDS)
+            raise OpenBenchBuildFailedException(message, '[OpenBench] %s and was killed\n\n%s' % (message, comp_output))
 
         # Verify that the compilation subprocess did not exit with errors
         if process.returncode:
